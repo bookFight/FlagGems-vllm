@@ -49,7 +49,11 @@ def _minimax_bf16_kernel(
     # Keep distinct base pointers in their own branches for Ascend lowering.
     if is_index:
         x = tl.load(
-            index_packed + token * INDEX_STRIDE + INDEX_OFFSET + (head - NQ - 2) * 128 + d
+            index_packed
+            + token * INDEX_STRIDE
+            + INDEX_OFFSET
+            + (head - NQ - 2) * 128
+            + d
         )
     else:
         x = tl.load(packed + token * PACKED_STRIDE + head * 128 + d)

@@ -26,14 +26,18 @@ from flaggems_vllm.runtime.backend._ascend.tensorview import (
 from flaggems_vllm.utils import HAS_TLE, has_triton_tle_attrs
 
 logger = logging.getLogger(__name__)
-_HAS_MINIMAX_TLE = HAS_TENSORVIEW and HAS_TLE and has_triton_tle_attrs(
-    (
-        "dsa.tile_alloc",
-        "dsa.to_buffer",
-        "dsa.tile_to_tensor",
-        "dsa.ascend.UB",
-        "load",
-        "make_gather_scatter_view",
+_HAS_MINIMAX_TLE = (
+    HAS_TENSORVIEW
+    and HAS_TLE
+    and has_triton_tle_attrs(
+        (
+            "dsa.tile_alloc",
+            "dsa.to_buffer",
+            "dsa.tile_to_tensor",
+            "dsa.ascend.UB",
+            "load",
+            "make_gather_scatter_view",
+        )
     )
 )
 if _HAS_MINIMAX_TLE:
