@@ -15,6 +15,7 @@ import triton.language as tl
 
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
+from flaggems_vllm.utils.fp8_encode import fp8_e4m3fn_bits
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ def _fused_minimax_m3_kernel(
     HAS_IQ_OUT: tl.constexpr,
     FP8_KV: tl.constexpr,
     NATIVE_WARP_REDUCTION: tl.constexpr = True,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -139,7 +141,10 @@ def _fused_minimax_m3_kernel(
                     + d
                 )
                 if FP8_KV:
-                    encoded = result.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+                    if SOFTWARE_FP8:
+                        encoded = fp8_e4m3fn_bits(result).to(tl.uint8)
+                    else:
+                        encoded = result.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
                     tl.store(kv_cache + target, encoded)
                 else:
                     tl.store(kv_cache + target, result)
@@ -279,6 +284,10 @@ def _fused_minimax_m3_op(
         extra_meta = (False,)
     else:
         logger.debug("GEMS FUSED_MINIMAX_M3_QKNORM_ROPE_KV_INSERT")
+        # Ampere cannot lower a native E4M3 cast. The byte encoder preserves
+        # the same KV cache format on these devices.
+        if device.vendor_name == "nvidia" and fp8_kv:
+            extra_meta = (True, torch.cuda.get_device_capability(qkv.device) < (8, 9))
     with torch_device_fn.device(qkv.device):
         kernel[(qkv.shape[0], head_programs)](
             qkv,

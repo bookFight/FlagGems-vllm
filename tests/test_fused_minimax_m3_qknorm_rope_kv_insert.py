@@ -230,9 +230,15 @@ def test_fused_minimax_m3_native_bitwise(tokens, rotary, fp8, hnd):
         )
         for a in args
     ]
+    # The installed vLLM ABI packs K and V into the last dimension of a
+    # head-major cache. Compare its logical view with both candidate layouts.
+    native_cache = torch.full((8, nkv, block, 256), 53, device="cuda", dtype=dtype)
+    expected[14] = native_cache
     native(*expected)
     flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*args)
-    for i in (0, 14, 15, 17, 18):
+    native_logical = native_cache.view(8, nkv, block, 2, 128).permute(0, 3, 2, 1, 4)
+    assert torch.equal(cache, native_logical), "KV cache"
+    for i in (0, 15, 17, 18):
         assert torch.equal(args[i], expected[i]), i
 
 
