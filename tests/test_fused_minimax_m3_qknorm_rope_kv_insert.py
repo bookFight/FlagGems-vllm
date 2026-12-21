@@ -167,7 +167,8 @@ def test_fused_minimax_m3_norm_only_graph():
 
 
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "metax" or flaggems_vllm.device != "cuda",
+    flaggems_vllm.vendor_name in ("metax", "thead", "hygon")
+    or flaggems_vllm.device != "cuda",
     reason="Native CUDA bitwise comparison requires the CUDA reduction order",
 )
 @pytest.mark.parametrize("tokens", [1, 7, 64])
@@ -175,8 +176,6 @@ def test_fused_minimax_m3_norm_only_graph():
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("hnd", [False, True])
 def test_fused_minimax_m3_native_bitwise(tokens, rotary, fp8, hnd):
-    if flaggems_vllm.vendor_name == "thead":
-        pytest.skip("T-Head uses tolerance-based native checks")
     pytest.importorskip("vllm._C_stable_libtorch")
     native = getattr(torch.ops._C, "fused_minimax_m3_qknorm_rope_kv_insert", None)
     if native is None:
@@ -276,12 +275,15 @@ def test_metax_dual_q_cache(tokens, block, caplog):
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head required")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("thead", "hygon"),
+    reason="T-Head or Hygon required",
+)
 @pytest.mark.parametrize(
     "tokens,heads,block", [(1, 8, 16), (16, 8, 16), (128, 8, 64), (512, 16, 16)]
 )
 @pytest.mark.parametrize("packed", [False, True])
-def test_thead_minimax_native_cache(tokens, heads, block, packed):
+def test_grouped_minimax_native_cache(tokens, heads, block, packed):
     from benchmark.minimax_m3_reference import make_case, native, validate
 
     _, (na, no), (ga, go), expected = make_case(
@@ -297,24 +299,27 @@ def test_thead_minimax_native_cache(tokens, heads, block, packed):
         original = None
     if original is not None:
         original(*na)
-        validate("T-Head native vs CPU", no, expected)
+        validate("Native vs CPU", no, expected)
     flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
-    validate("T-Head FlagGems vs CPU", go, expected)
+    validate("FlagGems vs CPU", go, expected)
     if original is not None:
-        validate("T-Head FlagGems vs native", go, tuple(x.cpu() for x in no))
+        validate("FlagGems vs native", go, tuple(x.cpu() for x in no))
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head required")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("thead", "hygon"),
+    reason="T-Head or Hygon required",
+)
 @pytest.mark.parametrize("tokens,heads", [(1, 8), (16, 8), (512, 16)])
-def test_thead_minimax_native_fp8_cache(tokens, heads):
+def test_grouped_minimax_native_fp8_cache(tokens, heads):
     from benchmark.minimax_m3_reference import make_case, native
 
     try:
         original = native()
     except (ImportError, OSError, NotImplementedError) as exc:
         pytest.skip(f"Native MiniMax unavailable: {exc}")
-    _, (na, _), (ga, _), _ = make_case(
+    src, (na, _), (ga, _), _ = make_case(
         torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "head-major"
     )
     na, ga = list(na), list(ga)
@@ -324,7 +329,34 @@ def test_thead_minimax_native_fp8_cache(tokens, heads):
     na[-1] = ga[-1] = "fp8_e4m3"
     original(*na)
     flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
-    assert torch.equal(candidate_cache, native_cache)
+    if flaggems_vllm.vendor_name == "hygon":
+        # Hygon's native op rounds the normalized key to BF16 before E4M3.
+        # FlagGems encodes the FP32 result directly. Verify both against
+        # independent CPU references, including untouched cache bytes.
+        packed = src.cpu().view(tokens, heads + 4, 128)
+        key = literal_norm_rope(
+            packed[:, heads : heads + 1],
+            na[2].cpu(),
+            na[3].cpu(),
+            na[4].cpu(),
+            64,
+        )
+        value = packed[:, heads + 1 : heads + 2].float()
+        slots = na[12].cpu()
+        for actual, k in (
+            (candidate_cache, key),
+            (native_cache, key.bfloat16().float()),
+        ):
+            expected = torch.full(actual.shape, 53, dtype=torch.uint8)
+            expected[slots // 16, 0, slots % 16] = (
+                torch.cat((k, value), dim=-1)
+                .view(tokens, 256)
+                .to(torch.float8_e4m3fn)
+                .view(torch.uint8)
+            )
+            assert torch.equal(actual.cpu(), expected)
+    else:
+        assert torch.equal(candidate_cache, native_cache)
     for index in (0, 15, 17, 18):
         torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
 

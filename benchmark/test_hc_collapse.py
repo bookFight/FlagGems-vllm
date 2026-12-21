@@ -44,8 +44,8 @@ class HCCollapseBenchmark(base.Benchmark):
 @pytest.mark.hc_collapse
 @pytest.mark.skipif(
     flaggems_vllm.device not in ("cuda", "npu")
-    or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax", "thead"),
-    reason="Requires NVIDIA, Ascend, MetaX or T-Head",
+    or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax", "thead", "hygon"),
+    reason="Requires NVIDIA, Ascend, MetaX, T-Head or Hygon",
 )
 def test_hc_collapse():
     if not Config.query and Config.mode == BenchMode.CUDAGRAPH:
