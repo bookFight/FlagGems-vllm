@@ -22,9 +22,10 @@ from benchmark.hc_collapse_reference import source_reference, vendor_native
 from . import accuracy_utils, conftest
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.device not in ("cuda", "npu")
-    or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax", "thead", "hygon"),
-    reason="Requires NVIDIA, Ascend, MetaX, T-Head or Hygon",
+    flaggems_vllm.device not in ("cuda", "npu", "musa")
+    or flaggems_vllm.vendor_name
+    not in ("nvidia", "ascend", "metax", "thead", "hygon", "mthreads"),
+    reason="Requires NVIDIA, Ascend, MetaX, T-Head, Hygon or Moore Threads",
 )
 
 
@@ -85,9 +86,12 @@ def test_hc_collapse_special_values():
     x[0, 0, 0] = float("nan")
     x[0, 0, 1] = float("inf")
     x[0, 0, 2] = -float("inf")
-    expected = (p[..., None] * x.float()).sum(1).to(x.dtype)
+    # Use an independent IEEE reference: MUSA's Torch sum can turn isolated
+    # infinities into NaN, while both the vendor and FlagGems kernels preserve
+    # the expected infinity signs.
+    expected = (p.cpu()[..., None] * x.cpu().float()).sum(1).to(x.dtype)
     torch.testing.assert_close(
-        flaggems_vllm.hc_collapse(x, p), expected, equal_nan=True
+        flaggems_vllm.hc_collapse(x, p).cpu(), expected, equal_nan=True
     )
 
 

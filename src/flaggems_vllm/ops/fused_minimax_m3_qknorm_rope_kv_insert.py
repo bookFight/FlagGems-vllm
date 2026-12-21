@@ -320,8 +320,10 @@ def _fused_minimax_m3_op(
     kv_cache_dtype: str,
 ) -> None:
     """Same mutation/gather contract as vLLM's MiniMax M3 fused wrapper."""
-    if qkv.device.type not in ("cuda", "npu") or qkv.dtype != torch.bfloat16:
-        raise NotImplementedError("M3 cache writer requires CUDA or Ascend BF16 QKV")
+    if qkv.device.type not in ("cuda", "npu", "musa") or qkv.dtype != torch.bfloat16:
+        raise NotImplementedError(
+            "M3 cache writer requires CUDA, Ascend or MUSA BF16 QKV"
+        )
     assert num_heads > 0 and num_kv_heads > 0 and num_index_heads >= 0
     assert eps >= 0
     assert qkv.is_contiguous()
@@ -365,7 +367,7 @@ def _fused_minimax_m3_op(
         assert has_index and slot_mapping is not None and index_cache is not None
         assert slot_mapping.dtype == torch.int64 and slot_mapping.device == qkv.device
         assert slot_mapping.numel() >= qkv.shape[0] and slot_mapping.is_contiguous()
-        if device.vendor_name in ("thead", "hygon") and kv_cache.ndim == 4:
+        if device.vendor_name in ("thead", "hygon", "mthreads") and kv_cache.ndim == 4:
             # The vendor vLLM packs K and V along the last dimension. A metadata
             # view provides the same strides as the logical cache ABI.
             assert kv_cache.shape[1:] == (num_kv_heads, block_size, 256)
@@ -410,13 +412,18 @@ def _fused_minimax_m3_op(
     head_programs = packed_heads
     extra_meta = ()
     num_warps = 1
-    if device.vendor_name in ("thead", "hygon"):
+    if device.vendor_name in ("thead", "hygon", "mthreads"):
         if device.vendor_name == "thead":
             from flaggems_vllm.runtime.backend._thead.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
                 launch_config,
             )
-        else:
+        elif device.vendor_name == "hygon":
             from flaggems_vllm.runtime.backend._hygon.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+                launch_config,
+            )
+
+        else:
+            from flaggems_vllm.runtime.backend._mthreads.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
                 launch_config,
             )
 

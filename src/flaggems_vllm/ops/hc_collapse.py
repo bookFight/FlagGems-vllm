@@ -153,10 +153,16 @@ def hc_collapse(x, pre_mix):
         )
 
         return hygon_hc_collapse(x, pre_mix)
+    if runtime.device.vendor_name == "mthreads":
+        from flaggems_vllm.runtime.backend._mthreads.ops.hc_collapse import (
+            hc_collapse as mthreads_hc_collapse,
+        )
+
+        return mthreads_hc_collapse(x, pre_mix)
     validate_inputs(x, pre_mix)
     if x.device.type != "cuda" or runtime.device.vendor_name != "nvidia":
         raise NotImplementedError(
-            "hc_collapse requires NVIDIA, Ascend, MetaX, T-Head or Hygon tensors"
+            "hc_collapse requires NVIDIA, Ascend, MetaX, T-Head, Hygon or MUSA tensors"
         )
     t, hc, h = x.shape
     if not t or not h:

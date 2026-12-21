@@ -47,8 +47,8 @@ class OperatorBenchmark(base.Benchmark):
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name in ("nvidia", "metax", "thead", "hygon"),
-    reason="Use the native cache benchmark on NVIDIA, MetaX, T-Head and Hygon",
+    flaggems_vllm.vendor_name in ("nvidia", "metax", "thead", "hygon", "mthreads"),
+    reason="Use the native or native-component cache benchmark",
 )
 def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
     bench = OperatorBenchmark(
@@ -110,6 +110,57 @@ def test_perf_native_minimax_m3_cache():
         flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
 
     NativeCacheBenchmark(
+        op_name="fused_minimax_m3_qknorm_rope_kv_insert",
+        torch_op=run_native,
+        gems_op=run_gems,
+        dtypes=[torch.bfloat16],
+    ).run()
+
+
+class MthreadsComponentsBenchmark(NativeCacheBenchmark):
+    """Compare the same cache payload with installed MUSA components."""
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (t, q, 16) for t in (1, 16, 128, 512, 1024, 4096) for q in (8, 16)
+        ]
+        self.shape_desc = "T, Q heads, KV block size (MUSA native components)"
+
+    def get_input_iter(self, dtype):
+        from benchmark.minimax_m3_reference import (
+            make_case,
+            mthreads_components,
+            validate,
+        )
+
+        for t, heads, block in self.shapes:
+            src, (na, no), (ga, go), expected = make_case(
+                torch, t, block, (heads, 1, 1), self.device, "logical"
+            )
+            try:
+                prepared = mthreads_components(na)
+            except (ImportError, OSError, NotImplementedError) as exc:
+                pytest.skip(f"MUSA native components unavailable: {exc}")
+            self.torch_op(src, na, ga, prepared=prepared)
+            self.gems_op(src, na, ga, prepared=prepared)
+            validate("MUSA components vs CPU", no, expected)
+            validate("FlagGems vs CPU", go, expected)
+            self.base_variant = f"MUSA_components_Q{heads}_B{block}"
+            yield src, na, ga, {"prepared": prepared}
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
+def test_perf_mthreads_minimax_m3_components():
+    def run_native(src, na, ga, prepared):
+        na[0].copy_(src)
+        prepared()
+
+    def run_gems(src, na, ga, prepared):
+        ga[0].copy_(src)
+        flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+
+    MthreadsComponentsBenchmark(
         op_name="fused_minimax_m3_qknorm_rope_kv_insert",
         torch_op=run_native,
         gems_op=run_gems,

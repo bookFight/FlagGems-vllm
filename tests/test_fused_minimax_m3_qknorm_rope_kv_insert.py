@@ -8,8 +8,8 @@ import flaggems_vllm
 pytestmark = [
     pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert,
     pytest.mark.skipif(
-        flaggems_vllm.device != "npu" and not torch.cuda.is_available(),
-        reason="CUDA or Ascend NPU required",
+        flaggems_vllm.device not in ("cuda", "npu", "musa"),
+        reason="CUDA, Ascend NPU or MUSA required",
     ),
 ]
 
@@ -122,6 +122,8 @@ def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
         )
         got = cache[slot // 16, :, slot % 16]
         if fp8:
+            if device == "musa":
+                got, want = got.cpu(), want.cpu()
             got = got.view(torch.float8_e4m3fn).float()
             want = want.to(torch.float8_e4m3fn).float()
             torch.testing.assert_close(got, want, atol=0.125, rtol=0.125)
@@ -135,14 +137,17 @@ def test_fused_minimax_m3_cache(tokens, rotary, fp8, gather):
     assert bool((cache[3] == 11).all()) and bool((index[63] == 11).all())
 
 
-@pytest.mark.skipif(flaggems_vllm.device != "cuda", reason="CUDA graph required")
+@pytest.mark.skipif(
+    flaggems_vllm.device not in ("cuda", "musa"), reason="Device graph required"
+)
 def test_fused_minimax_m3_norm_only_graph():
-    x = torch.randn((3, 8 * 128), device="cuda", dtype=torch.bfloat16)
+    device = flaggems_vllm.device
+    x = torch.randn((3, 8 * 128), device=device, dtype=torch.bfloat16)
     original = x.clone()
-    w = torch.zeros((128,), device="cuda", dtype=torch.bfloat16)
-    cs = torch.randn((16, 64), device="cuda", dtype=torch.bfloat16)
-    pos = torch.arange(3, device="cuda", dtype=torch.int64)
-    out = torch.empty((3, 4, 128), device="cuda", dtype=torch.bfloat16)
+    w = torch.zeros((128,), device=device, dtype=torch.bfloat16)
+    cs = torch.randn((16, 64), device=device, dtype=torch.bfloat16)
+    pos = torch.arange(3, device=device, dtype=torch.int64)
+    out = torch.empty((3, 4, 128), device=device, dtype=torch.bfloat16)
 
     def run():
         flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
@@ -150,8 +155,9 @@ def test_fused_minimax_m3_norm_only_graph():
         )
 
     run()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    graph_api = torch.musa if device == "musa" else torch.cuda
+    g = graph_api.MUSAGraph() if device == "musa" else graph_api.CUDAGraph()
+    with graph_api.graph(g):
         run()
     x.copy_(original)
     pos.add_(3)
@@ -276,8 +282,8 @@ def test_metax_dual_q_cache(tokens, block, caplog):
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "hygon"),
-    reason="T-Head or Hygon required",
+    flaggems_vllm.vendor_name not in ("thead", "hygon", "mthreads"),
+    reason="T-Head, Hygon or Moore Threads required",
 )
 @pytest.mark.parametrize(
     "tokens,heads,block", [(1, 8, 16), (16, 8, 16), (128, 8, 64), (512, 16, 16)]
@@ -294,7 +300,7 @@ def test_grouped_minimax_native_cache(tokens, heads, block, packed):
         logical = ga[14]
         ga[14] = logical.permute(0, 3, 2, 1, 4).view(-1, 1, block, 256)
     try:
-        original = native()
+        original = native(flaggems_vllm.device)
     except (ImportError, OSError, NotImplementedError):
         original = None
     if original is not None:
@@ -359,6 +365,54 @@ def test_grouped_minimax_native_fp8_cache(tokens, heads):
         assert torch.equal(candidate_cache, native_cache)
     for index in (0, 15, 17, 18):
         torch.testing.assert_close(ga[index], na[index], atol=0.016, rtol=0.008)
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
+@pytest.mark.parametrize("tokens,heads", [(16, 8), (512, 16)])
+def test_mthreads_minimax_components(tokens, heads):
+    from benchmark.minimax_m3_reference import make_case, mthreads_components, validate
+
+    _, (na, no), (ga, go), expected = make_case(
+        torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "logical"
+    )
+    try:
+        prepared = mthreads_components(na)
+    except (ImportError, OSError, NotImplementedError) as exc:
+        pytest.skip(f"MUSA native components unavailable: {exc}")
+    prepared()
+    validate("MUSA components vs CPU", no, expected)
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+    validate("FlagGems vs CPU", go, expected)
+    validate("FlagGems vs MUSA components", go, tuple(x.cpu() for x in no))
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA required")
+@pytest.mark.parametrize("tokens,heads", [(1, 8), (16, 8), (512, 16)])
+def test_mthreads_minimax_packed_fp8(tokens, heads):
+    from benchmark.minimax_m3_reference import make_case
+
+    src, (na, _), (ga, _), _ = make_case(
+        torch, tokens, 16, (heads, 1, 1), flaggems_vllm.device, "head-major"
+    )
+    ga = list(ga)
+    cache = torch.full(na[14].shape, 53, dtype=torch.uint8, device="musa")
+    ga[14], ga[-1] = cache, "fp8_e4m3"
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+
+    packed = src.cpu().view(tokens, heads + 4, 128)
+    key = literal_norm_rope(
+        packed[:, heads : heads + 1], na[2].cpu(), na[3].cpu(), na[4].cpu(), 64
+    )
+    value = packed[:, heads + 1 : heads + 2].float()
+    expected = torch.full(cache.shape, 53, dtype=torch.uint8)
+    slots = na[12].cpu()
+    expected[slots // 16, 0, slots % 16] = (
+        torch.cat((key, value), -1)
+        .view(tokens, 256)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    assert torch.equal(cache.cpu(), expected)
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
